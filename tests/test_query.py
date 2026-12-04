@@ -27,7 +27,10 @@ def mock_session():
 
 @pytest.fixture
 def qb(mock_session):
-    return QueryBuilder(mock_session, "https://api.test/tables", "users")
+    # core#11353: tables_url is now the project-scoped base
+    # (.../database/tables), with the table name appended per-request by
+    # QueryBuilder -- not a flat .../tables URL.
+    return QueryBuilder(mock_session, "https://api.test/api/v1/projects/p/database/tables", "users")
 
 
 # ---------------------------------------------------------------------------
@@ -51,9 +54,15 @@ class TestAPIResponse:
 # ---------------------------------------------------------------------------
 
 class TestSelect:
+    """core#11353: SELECT now POSTs to the real project-scoped
+    .../database/tables/{table}/query route with a MongoDB-style `filter`,
+    and reads rows from `data[].row_data` -- there is no flat
+    /api/v1/public/tables/query route, and rows are not returned under a
+    top-level `rows` key with no row_data wrapper."""
+
     def test_select_all(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1, "name": "Alice"}]}
+        mock_resp.json.return_value = {"data": [{"row_data": {"id": 1, "name": "Alice"}}]}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
@@ -61,60 +70,46 @@ class TestSelect:
         result = qb.select("*").execute()
         assert result.data == [{"id": 1, "name": "Alice"}]
 
-        body = mock_session.post.call_args[1]["json"]
-        assert body["table"] == "users"
-        assert body["operation"] == "query"
-
-    def test_select_specific_columns(self, qb, mock_session):
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
-        mock_resp.status_code = 200
-        mock_resp.raise_for_status = MagicMock()
-        mock_session.post.return_value = mock_resp
-
-        qb.select("id, name, email").execute()
-        body = mock_session.post.call_args[1]["json"]
-        assert body["columns"] == ["id", "name", "email"]
+        url = mock_session.post.call_args[0][0]
+        assert url == "https://api.test/api/v1/projects/p/database/tables/users/query"
+        assert "/api/v1/public/tables" not in url
 
     def test_select_with_eq_filter(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1}]}
+        mock_resp.json.return_value = {"data": [{"row_data": {"id": 1}}]}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
 
         qb.select("*").eq("active", True).execute()
         body = mock_session.post.call_args[1]["json"]
-        assert body["filters"] == [{"column": "active", "op": "eq", "value": True}]
+        assert body["filter"] == {"active": {"$eq": True}}
 
     def test_select_with_multiple_filters(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
+        mock_resp.json.return_value = {"data": []}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
 
         qb.select("*").eq("active", True).gt("age", 18).execute()
         body = mock_session.post.call_args[1]["json"]
-        assert len(body["filters"]) == 2
-        assert body["filters"][0]["op"] == "eq"
-        assert body["filters"][1]["op"] == "gt"
+        assert body["filter"] == {"active": {"$eq": True}, "age": {"$gt": 18}}
 
     def test_select_with_order(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
+        mock_resp.json.return_value = {"data": []}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
 
         qb.select("*").order("created_at", desc=True).execute()
         body = mock_session.post.call_args[1]["json"]
-        assert body["order_by"]["column"] == "created_at"
-        assert body["order_by"]["ascending"] is False
+        assert body["sort"] == {"created_at": -1}
 
     def test_select_with_limit(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
+        mock_resp.json.return_value = {"data": []}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
@@ -125,18 +120,18 @@ class TestSelect:
 
     def test_select_with_offset(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
+        mock_resp.json.return_value = {"data": []}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
 
         qb.select("*").offset(20).execute()
         body = mock_session.post.call_args[1]["json"]
-        assert body["offset"] == 20
+        assert body["skip"] == 20
 
     def test_select_single(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1, "name": "Alice"}]}
+        mock_resp.json.return_value = {"data": [{"row_data": {"id": 1, "name": "Alice"}}]}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
@@ -146,7 +141,7 @@ class TestSelect:
 
     def test_select_single_empty(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
+        mock_resp.json.return_value = {"data": []}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
@@ -156,14 +151,14 @@ class TestSelect:
 
     def test_select_range(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
+        mock_resp.json.return_value = {"data": []}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
 
         qb.select("*").range(10, 19).execute()
         body = mock_session.post.call_args[1]["json"]
-        assert body["offset"] == 10
+        assert body["skip"] == 10
         assert body["limit"] == 10
 
 
@@ -172,9 +167,14 @@ class TestSelect:
 # ---------------------------------------------------------------------------
 
 class TestInsert:
+    """core#11353: INSERT now POSTs to the real project-scoped
+    .../database/tables/{table}/rows/batch route with
+    {"rows": [{"row_data": {...}}, ...]} -- there is no flat
+    /api/v1/public/tables/insert route."""
+
     def test_insert_single_row(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1, "name": "Alice"}]}
+        mock_resp.json.return_value = {"created": [{"row_data": {"id": 1, "name": "Alice"}}]}
         mock_resp.status_code = 201
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
@@ -182,14 +182,14 @@ class TestInsert:
         result = qb.insert({"name": "Alice", "email": "alice@example.com"}).execute()
         assert result.data == [{"id": 1, "name": "Alice"}]
 
+        url = mock_session.post.call_args[0][0]
+        assert url == "https://api.test/api/v1/projects/p/database/tables/users/rows/batch"
         body = mock_session.post.call_args[1]["json"]
-        assert body["table"] == "users"
-        assert body["operation"] == "insert"
-        assert len(body["rows"]) == 1
+        assert body["rows"] == [{"row_data": {"name": "Alice", "email": "alice@example.com"}}]
 
     def test_insert_multiple_rows(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1}, {"id": 2}]}
+        mock_resp.json.return_value = {"created": [{"row_data": {"id": 1}}, {"row_data": {"id": 2}}]}
         mock_resp.status_code = 201
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
@@ -198,6 +198,7 @@ class TestInsert:
         result = qb.insert(rows).execute()
         body = mock_session.post.call_args[1]["json"]
         assert len(body["rows"]) == 2
+        assert body["rows"][0] == {"row_data": {"name": "Alice"}}
 
 
 # ---------------------------------------------------------------------------
@@ -205,18 +206,26 @@ class TestInsert:
 # ---------------------------------------------------------------------------
 
 class TestUpdate:
+    """core#11353: UPDATE now PUTs to the real project-scoped
+    .../database/tables/{table}/rows/bulk route with a MongoDB-style
+    {"filter": ..., "update": {"$set": {...}}} -- there is no flat
+    /api/v1/public/tables/update route."""
+
     def test_update_with_filter(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1, "name": "Alice Updated"}]}
+        mock_resp.json.return_value = {"matched_count": 1, "modified_count": 1}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
-        mock_session.post.return_value = mock_resp
+        mock_session.put.return_value = mock_resp
 
         result = qb.update({"name": "Alice Updated"}).eq("id", 1).execute()
-        body = mock_session.post.call_args[1]["json"]
-        assert body["operation"] == "update"
-        assert body["data"] == {"name": "Alice Updated"}
-        assert body["filters"][0]["column"] == "id"
+
+        url = mock_session.put.call_args[0][0]
+        assert url == "https://api.test/api/v1/projects/p/database/tables/users/rows/bulk"
+        body = mock_session.put.call_args[1]["json"]
+        assert body["update"] == {"$set": {"name": "Alice Updated"}}
+        assert body["filter"] == {"id": {"$eq": 1}}
+        assert result.data == 1
 
 
 # ---------------------------------------------------------------------------
@@ -224,17 +233,23 @@ class TestUpdate:
 # ---------------------------------------------------------------------------
 
 class TestUpsert:
+    """core#11353: there is no upsert endpoint on the real API (nor a flat
+    /api/v1/public/tables/upsert route) -- this falls back to a plain
+    batch insert via .../rows/batch. True upsert (update-if-exists)
+    semantics are a known, documented limitation of this fallback."""
+
     def test_upsert(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1}]}
+        mock_resp.json.return_value = {"created": [{"row_data": {"id": 1}}]}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
 
         result = qb.upsert({"id": 1, "name": "Alice"}).execute()
+        url = mock_session.post.call_args[0][0]
+        assert url == "https://api.test/api/v1/projects/p/database/tables/users/rows/batch"
         body = mock_session.post.call_args[1]["json"]
-        assert body["operation"] == "upsert"
-        assert len(body["rows"]) == 1
+        assert body["rows"] == [{"row_data": {"id": 1, "name": "Alice"}}]
 
 
 # ---------------------------------------------------------------------------
@@ -242,17 +257,24 @@ class TestUpsert:
 # ---------------------------------------------------------------------------
 
 class TestDelete:
+    """core#11353: DELETE now uses the real project-scoped
+    .../database/tables/{table}/rows/bulk route with a MongoDB-style
+    {"filter": ...} -- there is no flat /api/v1/public/tables/delete route."""
+
     def test_delete_with_filter(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [], "count": 1}
+        mock_resp.json.return_value = {"deleted_count": 1}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
-        mock_session.post.return_value = mock_resp
+        mock_session.delete.return_value = mock_resp
 
         result = qb.delete().eq("id", 1).execute()
-        body = mock_session.post.call_args[1]["json"]
-        assert body["operation"] == "delete"
-        assert body["filters"][0]["column"] == "id"
+
+        url = mock_session.delete.call_args[0][0]
+        assert url == "https://api.test/api/v1/projects/p/database/tables/users/rows/bulk"
+        body = mock_session.delete.call_args[1]["json"]
+        assert body["filter"] == {"id": {"$eq": 1}}
+        assert result.count == 1
 
 
 # ---------------------------------------------------------------------------

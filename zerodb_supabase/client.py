@@ -62,7 +62,25 @@ class Client:
             "X-Project-ID": self._project_id,
         })
 
-        self._tables_url = f"{self._base_url}/api/v1/public/tables"
+        # core#11353: the real tables API is project-scoped -- the flat
+        # /api/v1/public/tables route used before this fix does not exist
+        # and 404s against the live API.
+        self._tables_url = (
+            f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables"
+        )
+        # NOTE (core#11353): /api/v1/public/files and the bucket/path-based
+        # storage model StorageClient/FunctionsClient assume (buckets,
+        # upload/download/list/move/copy by arbitrary path, invokable named
+        # functions) have NO real equivalent on the live API at all -- the
+        # real files API is keyed by file_id (UUID) with no bucket concept,
+        # and the real hooks API is a webhook-registry CRUD keyed by hook_id
+        # (UUID), not an invokable RPC by name. Re-pointing these two to a
+        # flat prefix would still 404 identically to today, just on a
+        # /projects/{id}/... path instead of /public/...; a real fix needs a
+        # product decision on the storage/functions model, not a URL change,
+        # so StorageClient/FunctionsClient are left unmodified by this fix
+        # (scope: table CRUD URL-scoping per core#11353's "mostly mechanical"
+        # framing -- the issue explicitly left files/events usage unmapped).
         self._files_url = f"{self._base_url}/api/v1/public/files"
         self._hooks_url = f"{self._base_url}/api/v1/public/hooks"
 

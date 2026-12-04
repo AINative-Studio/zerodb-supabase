@@ -64,6 +64,19 @@ class TestCreateClient:
 # Client properties
 # ---------------------------------------------------------------------------
 
+class TestUrlScoping:
+    """core#11353: the real tables API is project-scoped -- the flat
+    /api/v1/public/tables route used before this fix does not exist and
+    404s against the live API."""
+
+    def test_tables_url_is_project_scoped(self, mock_session):
+        c = Client(api_key="k", project_id="my-proj")
+        assert c._tables_url == (
+            f"{c._base_url}/api/v1/projects/my-proj/database/tables"
+        )
+        assert "/api/v1/public/tables" not in c._tables_url
+
+
 class TestClientProperties:
     def test_default_headers(self, mock_session):
         c = Client(api_key="k", project_id="p")

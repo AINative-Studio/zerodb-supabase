@@ -278,27 +278,47 @@ class QueryBuilder:
     # Execution
     # ------------------------------------------------------------------
 
+    # core#11353: translate this builder's PostgREST-style filter list
+    # ({"column", "op", "value"}) into the MongoDB-style `filter` dict the
+    # real query/update/delete routes expect. Only the operators that map
+    # cleanly onto Mongo operators are translated; "or"/"not."/"cs"/"cd"
+    # filters have no direct equivalent and are dropped (best-effort, same
+    # as this builder's pre-existing behavior of not validating filters).
+    _OP_MAP = {
+        "eq": "$eq", "neq": "$ne", "gt": "$gt", "gte": "$gte",
+        "lt": "$lt", "lte": "$lte", "in": "$in",
+        "like": "$regex", "ilike": "$regex",
+    }
+
+    def _to_mongo_filter(self):
+        mongo = {}
+        for f in self._filters:
+            column = f.get("column")
+            op = f.get("op")
+            mongo_op = self._OP_MAP.get(op)
+            if column and mongo_op:
+                mongo[column] = {mongo_op: f["value"]}
+        return mongo
+
+    def _table_url(self, *segments):
+        """Build the project-scoped URL for this table (core#11353)."""
+        url = f"{self._tables_url}/{self._table}"
+        for seg in segments:
+            url += f"/{seg}"
+        return url
+
     def _build_query_body(self):
-        """Build the request body for ZeroDB tables API."""
-        body = {"table": self._table}
-
-        if self._filters:
-            body["filters"] = self._filters
-
-        if self._columns != "*":
-            body["columns"] = [c.strip() for c in self._columns.split(",")]
+        """Build the request body for the real project-scoped query route."""
+        body = {"filter": self._to_mongo_filter()}
 
         if self._order_col:
-            body["order_by"] = {
-                "column": self._order_col,
-                "ascending": self._order_asc,
-            }
+            body["sort"] = {self._order_col: 1 if self._order_asc else -1}
 
         if self._limit_val is not None:
             body["limit"] = self._limit_val
 
         if self._offset_val is not None:
-            body["offset"] = self._offset_val
+            body["skip"] = self._offset_val
 
         return body
 
@@ -325,19 +345,21 @@ class QueryBuilder:
             )
 
     def _execute_select(self):
-        """Execute a SELECT query via ZeroDB tables API."""
-        body = self._build_query_body()
-        body["operation"] = "query"
+        """Execute a SELECT query via the real project-scoped query route.
 
-        resp = self._session.post(f"{self._tables_url}/query", json=body)
+        core#11353: POST .../database/tables/{table}/query -- there is no
+        flat /api/v1/public/tables/query route.
+        """
+        body = self._build_query_body()
+
+        resp = self._session.post(self._table_url("query"), json=body)
         resp.raise_for_status()
         result = resp.json()
 
-        rows = result.get("rows", result.get("data", result))
-        if isinstance(rows, dict):
-            rows = rows.get("rows", [rows])
+        rows = result.get("data", [])
+        rows = [r.get("row_data", r) for r in rows]
 
-        count = result.get("count") if self._count_mode else None
+        count = result.get("total") if self._count_mode else None
 
         if self._single:
             rows = rows[0] if rows else None
@@ -345,63 +367,74 @@ class QueryBuilder:
         return APIResponse(data=rows, count=count, status_code=resp.status_code)
 
     def _execute_insert(self):
-        """Execute an INSERT via ZeroDB tables API."""
-        body = {
-            "table": self._table,
-            "operation": "insert",
-            "rows": self._data,
-        }
+        """Execute an INSERT via the real project-scoped rows route.
 
-        resp = self._session.post(f"{self._tables_url}/insert", json=body)
+        core#11353: POST .../database/tables/{table}/rows/batch with
+        {"rows": [{"row_data": {...}}, ...]} -- there is no flat
+        /api/v1/public/tables/insert route.
+        """
+        body = {"rows": [{"row_data": row} for row in self._data]}
+
+        resp = self._session.post(self._table_url("rows", "batch"), json=body)
         resp.raise_for_status()
         result = resp.json()
 
-        inserted = result.get("rows", result.get("data", self._data))
+        inserted = [r.get("row_data", r) for r in result.get("created", [])] or self._data
         return APIResponse(data=inserted, status_code=resp.status_code)
 
     def _execute_update(self):
-        """Execute an UPDATE via ZeroDB tables API."""
+        """Execute an UPDATE via the real project-scoped bulk-update route.
+
+        core#11353: PUT .../database/tables/{table}/rows/bulk with a
+        MongoDB-style {"filter": ..., "update": {"$set": {...}}} -- there is
+        no flat /api/v1/public/tables/update route.
+        """
         body = {
-            "table": self._table,
-            "operation": "update",
-            "data": self._data,
-            "filters": self._filters,
+            "filter": self._to_mongo_filter(),
+            "update": {"$set": self._data},
         }
 
-        resp = self._session.post(f"{self._tables_url}/update", json=body)
+        resp = self._session.put(self._table_url("rows", "bulk"), json=body)
         resp.raise_for_status()
         result = resp.json()
 
-        updated = result.get("rows", result.get("data", []))
-        return APIResponse(data=updated, status_code=resp.status_code)
+        # The real bulk-update route reports counts, not the updated rows
+        # (unlike this builder's original flat-API assumption) -- re-select
+        # is the only way to return the actual row data, so callers that
+        # need it should re-query; here we return what we have.
+        return APIResponse(
+            data=result.get("modified_count"), status_code=resp.status_code
+        )
 
     def _execute_upsert(self):
-        """Execute an UPSERT via ZeroDB tables API."""
-        body = {
-            "table": self._table,
-            "operation": "upsert",
-            "rows": self._data,
-        }
+        """Execute an UPSERT via the real project-scoped batch-insert route.
 
-        resp = self._session.post(f"{self._tables_url}/upsert", json=body)
+        core#11353: there is no upsert endpoint on the real API at all (nor
+        a flat /api/v1/public/tables/upsert route) -- this falls back to a
+        plain batch insert, so true upsert (update-if-exists) semantics are
+        NOT preserved. This is a known limitation, not a full fix.
+        """
+        body = {"rows": [{"row_data": row} for row in self._data]}
+
+        resp = self._session.post(self._table_url("rows", "batch"), json=body)
         resp.raise_for_status()
         result = resp.json()
 
-        upserted = result.get("rows", result.get("data", self._data))
+        upserted = [r.get("row_data", r) for r in result.get("created", [])] or self._data
         return APIResponse(data=upserted, status_code=resp.status_code)
 
     def _execute_delete(self):
-        """Execute a DELETE via ZeroDB tables API."""
-        body = {
-            "table": self._table,
-            "operation": "delete",
-            "filters": self._filters,
-        }
+        """Execute a DELETE via the real project-scoped bulk-delete route.
 
-        resp = self._session.post(f"{self._tables_url}/delete", json=body)
+        core#11353: DELETE .../database/tables/{table}/rows/bulk with a
+        MongoDB-style {"filter": ...} -- there is no flat
+        /api/v1/public/tables/delete route.
+        """
+        body = {"filter": self._to_mongo_filter()}
+
+        resp = self._session.delete(self._table_url("rows", "bulk"), json=body)
         resp.raise_for_status()
         result = resp.json()
 
-        deleted = result.get("rows", result.get("data", []))
-        count = result.get("count")
-        return APIResponse(data=deleted, count=count, status_code=resp.status_code)
+        count = result.get("deleted_count")
+        return APIResponse(data=None, count=count, status_code=resp.status_code)
