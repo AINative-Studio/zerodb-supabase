@@ -4,7 +4,62 @@ QueryBuilder -- Supabase-compatible query builder for ZeroDB tables.
 Supports the Supabase chaining pattern:
 
     client.table('users').select('*').eq('active', True).limit(10).execute()
+
+Maps onto the real, project-scoped ZeroDB tables API (Refs #11353):
+  - select -> POST .../tables/{table}/query   (MongoDB-style `filter`)
+  - insert -> POST .../tables/{table}/rows            (single row, `row_data`)
+            / POST .../tables/{table}/rows/batch       (multiple rows)
+  - update -> PUT  .../tables/{table}/rows/bulk  ({"filter", "update": {"$set": ...}})
+  - delete -> DELETE .../tables/{table}/rows/bulk  ({"filter": ...})
+
+There is no generic /insert, /update, /upsert, /delete, /query dispatcher on
+the real API (unlike the previous code's assumption) -- each verb has its
+own resource-specific route. There is also no upsert for table rows at all
+(only for vectors) -- `upsert()` here degrades to insert-only and raises if
+the caller relies on update-on-conflict semantics; see `_execute_upsert`.
 """
+
+# PostgREST-style filter operator -> MongoDB-style operator the real
+# /database/tables/{table}/query and rows/bulk routes understand
+# (MongoFilterTranslator supports $eq, $ne, $gt, $gte, $lt, $lte, $in, $nin,
+# $contains, $icontains, $ieq, $regex -- Refs #11353).
+_OP_MAP = {
+    "eq": "$eq",
+    "neq": "$ne",
+    "gt": "$gt",
+    "gte": "$gte",
+    "lt": "$lt",
+    "lte": "$lte",
+    "like": "$contains",
+    "ilike": "$icontains",
+    "in": "$in",
+}
+
+
+def _translate_filters(filters):
+    """Translate a list of PostgREST-style filter dicts
+    ({"column": ..., "op": ..., "value": ...}) into a single MongoDB-style
+    `filter` dict the real tables API understands.
+
+    `is_`/`not_`/`contains`/`contained_by`/`or_` have no real equivalent on
+    this API (no IS-null-check operator distinct from $eq, no negation
+    wrapper, no array containment, no OR) and are dropped with a
+    ValueError rather than silently mistranslated -- callers relying on
+    those need a different query strategy (Refs #11353).
+    """
+    result = {}
+    for f in filters:
+        op = f.get("op")
+        if op not in _OP_MAP:
+            raise ValueError(
+                f"zerodb-supabase: filter operator '{op}' has no equivalent "
+                "on the real ZeroDB tables API (Refs #11353) -- supported: "
+                f"{sorted(_OP_MAP)}"
+            )
+        column = f["column"]
+        mongo_op = _OP_MAP[op]
+        result.setdefault(column, {})[mongo_op] = f["value"]
+    return result
 
 
 class APIResponse:
@@ -29,8 +84,11 @@ class QueryBuilder:
 
     def __init__(self, session, tables_url, table_name):
         self._session = session
+        # tables_url is already project-scoped, e.g.
+        # ".../api/v1/projects/{project_id}/database/tables" -- Refs #11353.
         self._tables_url = tables_url
         self._table = table_name
+        self._table_url = f"{tables_url}/{table_name}"
         self._operation = None  # 'select', 'insert', 'update', 'upsert', 'delete'
         self._columns = "*"
         self._filters = []
@@ -278,27 +336,30 @@ class QueryBuilder:
     # Execution
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _unwrap_row(row):
+        """The real row schema nests stored fields under `row_data` --
+        {"row_id": ..., "row_data": {...the fields callers want...}}. Fall
+        back to a flat shape for backward/mocked-response compatibility
+        (Refs #11353)."""
+        return row.get("row_data", row) if isinstance(row, dict) else row
+
     def _build_query_body(self):
-        """Build the request body for ZeroDB tables API."""
-        body = {"table": self._table}
+        """Build the request body for the real
+        .../tables/{table}/query route (MongoQueryRequest -- Refs #11353)."""
+        body = {}
 
         if self._filters:
-            body["filters"] = self._filters
-
-        if self._columns != "*":
-            body["columns"] = [c.strip() for c in self._columns.split(",")]
+            body["filter"] = _translate_filters(self._filters)
 
         if self._order_col:
-            body["order_by"] = {
-                "column": self._order_col,
-                "ascending": self._order_asc,
-            }
+            body["sort"] = {self._order_col: 1 if self._order_asc else -1}
 
         if self._limit_val is not None:
             body["limit"] = self._limit_val
 
         if self._offset_val is not None:
-            body["offset"] = self._offset_val
+            body["skip"] = self._offset_val
 
         return body
 
@@ -325,19 +386,17 @@ class QueryBuilder:
             )
 
     def _execute_select(self):
-        """Execute a SELECT query via ZeroDB tables API."""
+        """Execute a SELECT via the real .../tables/{table}/query route."""
         body = self._build_query_body()
-        body["operation"] = "query"
 
-        resp = self._session.post(f"{self._tables_url}/query", json=body)
+        resp = self._session.post(f"{self._table_url}/query", json=body)
         resp.raise_for_status()
         result = resp.json()
 
-        rows = result.get("rows", result.get("data", result))
-        if isinstance(rows, dict):
-            rows = rows.get("rows", [rows])
+        raw_rows = result.get("rows", result.get("data", []))
+        rows = [self._unwrap_row(r) for r in raw_rows]
 
-        count = result.get("count") if self._count_mode else None
+        count = result.get("total") if self._count_mode else None
 
         if self._single:
             rows = rows[0] if rows else None
@@ -345,63 +404,71 @@ class QueryBuilder:
         return APIResponse(data=rows, count=count, status_code=resp.status_code)
 
     def _execute_insert(self):
-        """Execute an INSERT via ZeroDB tables API."""
-        body = {
-            "table": self._table,
-            "operation": "insert",
-            "rows": self._data,
-        }
+        """Execute an INSERT via the real tables API.
 
-        resp = self._session.post(f"{self._tables_url}/insert", json=body)
-        resp.raise_for_status()
-        result = resp.json()
+        A single row goes to POST .../rows ({"row_data": {...}}); multiple
+        rows go to POST .../rows/batch ({"rows": [{"row_data": {...}}, ...]})
+        -- Refs #11353.
+        """
+        rows = self._data if isinstance(self._data, list) else [self._data]
 
-        inserted = result.get("rows", result.get("data", self._data))
+        if len(rows) == 1:
+            resp = self._session.post(
+                f"{self._table_url}/rows", json={"row_data": rows[0]}
+            )
+            resp.raise_for_status()
+            result = resp.json()
+            inserted = [self._unwrap_row(result)]
+        else:
+            resp = self._session.post(
+                f"{self._table_url}/rows/batch",
+                json={"rows": [{"row_data": r} for r in rows]},
+            )
+            resp.raise_for_status()
+            result = resp.json()
+            raw = result.get("rows", result.get("data", []))
+            inserted = [self._unwrap_row(r) for r in raw] or rows
+
         return APIResponse(data=inserted, status_code=resp.status_code)
 
     def _execute_update(self):
-        """Execute an UPDATE via ZeroDB tables API."""
+        """Execute an UPDATE via the real PUT .../rows/bulk route
+        (BulkUpdateRequest: {"filter": ..., "update": {"$set": ...}})."""
         body = {
-            "table": self._table,
-            "operation": "update",
-            "data": self._data,
-            "filters": self._filters,
+            "filter": _translate_filters(self._filters) if self._filters else {},
+            "update": {"$set": self._data},
         }
 
-        resp = self._session.post(f"{self._tables_url}/update", json=body)
+        resp = self._session.put(f"{self._table_url}/rows/bulk", json=body)
         resp.raise_for_status()
         result = resp.json()
 
-        updated = result.get("rows", result.get("data", []))
-        return APIResponse(data=updated, status_code=resp.status_code)
+        return APIResponse(data=result, status_code=resp.status_code)
 
     def _execute_upsert(self):
-        """Execute an UPSERT via ZeroDB tables API."""
-        body = {
-            "table": self._table,
-            "operation": "upsert",
-            "rows": self._data,
-        }
-
-        resp = self._session.post(f"{self._tables_url}/upsert", json=body)
-        resp.raise_for_status()
-        result = resp.json()
-
-        upserted = result.get("rows", result.get("data", self._data))
-        return APIResponse(data=upserted, status_code=resp.status_code)
+        """Supabase upsert = insert-or-update-on-conflict. The real API has
+        NO upsert for table rows at all (only for vectors, Refs #11353) --
+        there is no server-side conflict target to upsert against. Rather
+        than silently behave like a plain insert (which would duplicate
+        rows on a repeat call, the opposite of what upsert() promises),
+        this raises so callers know to use insert()/update() explicitly."""
+        raise NotImplementedError(
+            "zerodb-supabase: upsert() has no equivalent on the real ZeroDB "
+            "tables API (Refs #11353) -- there is no row-level conflict "
+            "target to upsert against. Use insert() for new rows or "
+            "update() with an eq() filter for existing ones."
+        )
 
     def _execute_delete(self):
-        """Execute a DELETE via ZeroDB tables API."""
-        body = {
-            "table": self._table,
-            "operation": "delete",
-            "filters": self._filters,
-        }
+        """Execute a DELETE via the real DELETE .../rows/bulk route
+        (BulkDeleteRequest: {"filter": ...})."""
+        body = {"filter": _translate_filters(self._filters) if self._filters else {}}
 
-        resp = self._session.post(f"{self._tables_url}/delete", json=body)
+        resp = self._session.request(
+            "DELETE", f"{self._table_url}/rows/bulk", json=body
+        )
         resp.raise_for_status()
         result = resp.json()
 
-        deleted = result.get("rows", result.get("data", []))
-        count = result.get("count")
-        return APIResponse(data=deleted, count=count, status_code=resp.status_code)
+        count = result.get("deleted_count")
+        return APIResponse(data=result, count=count, status_code=resp.status_code)
