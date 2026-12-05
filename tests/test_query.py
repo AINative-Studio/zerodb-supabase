@@ -2,6 +2,12 @@
 Tests for zerodb-supabase QueryBuilder.
 
 Uses mocked HTTP responses -- no real API calls.
+
+Refs #11353: the real ZeroDB tables API is project-scoped and has no
+generic insert/update/upsert/delete/query dispatcher -- each verb has its
+own resource-specific route, and row content is nested under `row_data`.
+These tests assert against that real shape, not the previous fabricated
+flat-dispatcher shape.
 """
 
 import os
@@ -27,7 +33,11 @@ def mock_session():
 
 @pytest.fixture
 def qb(mock_session):
-    return QueryBuilder(mock_session, "https://api.test/tables", "users")
+    return QueryBuilder(
+        mock_session,
+        "https://api.ainative.studio/api/v1/projects/test-project/database/tables",
+        "users",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -51,9 +61,9 @@ class TestAPIResponse:
 # ---------------------------------------------------------------------------
 
 class TestSelect:
-    def test_select_all(self, qb, mock_session):
+    def test_select_all_uses_project_scoped_table_query_url(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1, "name": "Alice"}]}
+        mock_resp.json.return_value = {"data": [{"row_id": "r1", "row_data": {"id": 1, "name": "Alice"}}]}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
@@ -61,60 +71,60 @@ class TestSelect:
         result = qb.select("*").execute()
         assert result.data == [{"id": 1, "name": "Alice"}]
 
-        body = mock_session.post.call_args[1]["json"]
-        assert body["table"] == "users"
-        assert body["operation"] == "query"
+        url = mock_session.post.call_args[0][0]
+        assert url == (
+            "https://api.ainative.studio/api/v1/projects/test-project/"
+            "database/tables/users/query"
+        )
+        assert "/api/v1/public/" not in url
 
-    def test_select_specific_columns(self, qb, mock_session):
+    def test_select_with_eq_filter_translates_to_mongo_style(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
-        mock_resp.status_code = 200
-        mock_resp.raise_for_status = MagicMock()
-        mock_session.post.return_value = mock_resp
-
-        qb.select("id, name, email").execute()
-        body = mock_session.post.call_args[1]["json"]
-        assert body["columns"] == ["id", "name", "email"]
-
-    def test_select_with_eq_filter(self, qb, mock_session):
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1}]}
+        mock_resp.json.return_value = {"data": [{"row_data": {"id": 1}}]}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
 
         qb.select("*").eq("active", True).execute()
         body = mock_session.post.call_args[1]["json"]
-        assert body["filters"] == [{"column": "active", "op": "eq", "value": True}]
+        assert body["filter"] == {"active": {"$eq": True}}
 
     def test_select_with_multiple_filters(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
+        mock_resp.json.return_value = {"data": []}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
 
         qb.select("*").eq("active", True).gt("age", 18).execute()
         body = mock_session.post.call_args[1]["json"]
-        assert len(body["filters"]) == 2
-        assert body["filters"][0]["op"] == "eq"
-        assert body["filters"][1]["op"] == "gt"
+        assert body["filter"] == {"active": {"$eq": True}, "age": {"$gt": 18}}
 
     def test_select_with_order(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
+        mock_resp.json.return_value = {"data": []}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
 
         qb.select("*").order("created_at", desc=True).execute()
         body = mock_session.post.call_args[1]["json"]
-        assert body["order_by"]["column"] == "created_at"
-        assert body["order_by"]["ascending"] is False
+        assert body["sort"] == {"created_at": -1}
+
+    def test_select_with_order_ascending(self, qb, mock_session):
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"data": []}
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+        mock_session.post.return_value = mock_resp
+
+        qb.select("*").order("created_at").execute()
+        body = mock_session.post.call_args[1]["json"]
+        assert body["sort"] == {"created_at": 1}
 
     def test_select_with_limit(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
+        mock_resp.json.return_value = {"data": []}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
@@ -123,20 +133,22 @@ class TestSelect:
         body = mock_session.post.call_args[1]["json"]
         assert body["limit"] == 10
 
-    def test_select_with_offset(self, qb, mock_session):
+    def test_select_with_offset_maps_to_skip(self, qb, mock_session):
+        """The real MongoQueryRequest field is `skip`, not `offset`."""
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
+        mock_resp.json.return_value = {"data": []}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
 
         qb.select("*").offset(20).execute()
         body = mock_session.post.call_args[1]["json"]
-        assert body["offset"] == 20
+        assert body["skip"] == 20
+        assert "offset" not in body
 
     def test_select_single(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1, "name": "Alice"}]}
+        mock_resp.json.return_value = {"data": [{"row_data": {"id": 1, "name": "Alice"}}]}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
@@ -146,7 +158,7 @@ class TestSelect:
 
     def test_select_single_empty(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
+        mock_resp.json.return_value = {"data": []}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
@@ -154,17 +166,38 @@ class TestSelect:
         result = qb.select("*").eq("id", 999).single().execute()
         assert result.data is None
 
-    def test_select_range(self, qb, mock_session):
+    def test_select_range_maps_to_skip_and_limit(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": []}
+        mock_resp.json.return_value = {"data": []}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
 
         qb.select("*").range(10, 19).execute()
         body = mock_session.post.call_args[1]["json"]
-        assert body["offset"] == 10
+        assert body["skip"] == 10
         assert body["limit"] == 10
+
+    def test_select_flat_row_shape_still_works(self, qb, mock_session):
+        """Backward/mocked-response compatibility: a flat row dict (no
+        nested row_data) is also handled."""
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"data": [{"id": 1, "name": "Alice"}]}
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+        mock_session.post.return_value = mock_resp
+
+        result = qb.select("*").execute()
+        assert result.data == [{"id": 1, "name": "Alice"}]
+
+    def test_unsupported_filter_operator_raises(self, qb, mock_session):
+        """`contains`/`contained_by`/`or_`/`is_` have no real equivalent."""
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_session.post.return_value = mock_resp
+
+        with pytest.raises(ValueError, match="no equivalent"):
+            qb.select("*").is_("deleted_at", None).execute()
 
 
 # ---------------------------------------------------------------------------
@@ -172,32 +205,47 @@ class TestSelect:
 # ---------------------------------------------------------------------------
 
 class TestInsert:
-    def test_insert_single_row(self, qb, mock_session):
+    def test_insert_single_row_uses_rows_route(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1, "name": "Alice"}]}
+        mock_resp.json.return_value = {"row_id": "r1", "row_data": {"id": 1, "name": "Alice"}}
         mock_resp.status_code = 201
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
 
         result = qb.insert({"name": "Alice", "email": "alice@example.com"}).execute()
+
+        url = mock_session.post.call_args[0][0]
+        assert url == (
+            "https://api.ainative.studio/api/v1/projects/test-project/"
+            "database/tables/users/rows"
+        )
+        body = mock_session.post.call_args[1]["json"]
+        assert body["row_data"] == {"name": "Alice", "email": "alice@example.com"}
         assert result.data == [{"id": 1, "name": "Alice"}]
 
-        body = mock_session.post.call_args[1]["json"]
-        assert body["table"] == "users"
-        assert body["operation"] == "insert"
-        assert len(body["rows"]) == 1
-
-    def test_insert_multiple_rows(self, qb, mock_session):
+    def test_insert_multiple_rows_uses_batch_route(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1}, {"id": 2}]}
+        mock_resp.json.return_value = {
+            "rows": [
+                {"row_id": "r1", "row_data": {"id": 1, "name": "Alice"}},
+                {"row_id": "r2", "row_data": {"id": 2, "name": "Bob"}},
+            ]
+        }
         mock_resp.status_code = 201
         mock_resp.raise_for_status = MagicMock()
         mock_session.post.return_value = mock_resp
 
         rows = [{"name": "Alice"}, {"name": "Bob"}]
         result = qb.insert(rows).execute()
+
+        url = mock_session.post.call_args[0][0]
+        assert url == (
+            "https://api.ainative.studio/api/v1/projects/test-project/"
+            "database/tables/users/rows/batch"
+        )
         body = mock_session.post.call_args[1]["json"]
-        assert len(body["rows"]) == 2
+        assert body["rows"] == [{"row_data": {"name": "Alice"}}, {"row_data": {"name": "Bob"}}]
+        assert len(result.data) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -205,18 +253,23 @@ class TestInsert:
 # ---------------------------------------------------------------------------
 
 class TestUpdate:
-    def test_update_with_filter(self, qb, mock_session):
+    def test_update_with_filter_uses_rows_bulk_put(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1, "name": "Alice Updated"}]}
+        mock_resp.json.return_value = {"matched_count": 1, "modified_count": 1}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
-        mock_session.post.return_value = mock_resp
+        mock_session.put.return_value = mock_resp
 
-        result = qb.update({"name": "Alice Updated"}).eq("id", 1).execute()
-        body = mock_session.post.call_args[1]["json"]
-        assert body["operation"] == "update"
-        assert body["data"] == {"name": "Alice Updated"}
-        assert body["filters"][0]["column"] == "id"
+        qb.update({"name": "Alice Updated"}).eq("id", 1).execute()
+
+        url = mock_session.put.call_args[0][0]
+        assert url == (
+            "https://api.ainative.studio/api/v1/projects/test-project/"
+            "database/tables/users/rows/bulk"
+        )
+        body = mock_session.put.call_args[1]["json"]
+        assert body["filter"] == {"id": {"$eq": 1}}
+        assert body["update"] == {"$set": {"name": "Alice Updated"}}
 
 
 # ---------------------------------------------------------------------------
@@ -224,17 +277,12 @@ class TestUpdate:
 # ---------------------------------------------------------------------------
 
 class TestUpsert:
-    def test_upsert(self, qb, mock_session):
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [{"id": 1}]}
-        mock_resp.status_code = 200
-        mock_resp.raise_for_status = MagicMock()
-        mock_session.post.return_value = mock_resp
-
-        result = qb.upsert({"id": 1, "name": "Alice"}).execute()
-        body = mock_session.post.call_args[1]["json"]
-        assert body["operation"] == "upsert"
-        assert len(body["rows"]) == 1
+    def test_upsert_raises_not_implemented(self, qb, mock_session):
+        """Refs #11353: the real tables API has no upsert for rows (only
+        for vectors) -- there is no conflict target to upsert against."""
+        with pytest.raises(NotImplementedError, match="upsert"):
+            qb.upsert({"id": 1, "name": "Alice"}).execute()
+        mock_session.post.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -242,21 +290,27 @@ class TestUpsert:
 # ---------------------------------------------------------------------------
 
 class TestDelete:
-    def test_delete_with_filter(self, qb, mock_session):
+    def test_delete_with_filter_uses_rows_bulk_delete(self, qb, mock_session):
         mock_resp = MagicMock()
-        mock_resp.json.return_value = {"rows": [], "count": 1}
+        mock_resp.json.return_value = {"deleted_count": 1}
         mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
-        mock_session.post.return_value = mock_resp
+        mock_session.request.return_value = mock_resp
 
         result = qb.delete().eq("id", 1).execute()
-        body = mock_session.post.call_args[1]["json"]
-        assert body["operation"] == "delete"
-        assert body["filters"][0]["column"] == "id"
+
+        args, kwargs = mock_session.request.call_args
+        assert args[0] == "DELETE"
+        assert args[1] == (
+            "https://api.ainative.studio/api/v1/projects/test-project/"
+            "database/tables/users/rows/bulk"
+        )
+        assert kwargs["json"]["filter"] == {"id": {"$eq": 1}}
+        assert result.count == 1
 
 
 # ---------------------------------------------------------------------------
-# Filters
+# Filters (PostgREST-style builder methods -- unchanged)
 # ---------------------------------------------------------------------------
 
 class TestFilters:

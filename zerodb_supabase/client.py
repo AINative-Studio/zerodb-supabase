@@ -62,9 +62,19 @@ class Client:
             "X-Project-ID": self._project_id,
         })
 
-        self._tables_url = f"{self._base_url}/api/v1/public/tables"
-        self._files_url = f"{self._base_url}/api/v1/public/files"
-        self._hooks_url = f"{self._base_url}/api/v1/public/hooks"
+        # Project-scoped — Refs #11353. The flat /api/v1/public/tables and
+        # /api/v1/public/files routes do not exist; the real routes are
+        # /api/v1/projects/{project_id}/database/tables and .../files. Hooks
+        # are a genuine exception: the real hooks API is flat
+        # (/api/v1/hooks, Refs #11345/#11346) and scopes by project_id in
+        # the request body/query, not the URL path.
+        self._tables_url = (
+            f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables"
+        )
+        self._files_url = (
+            f"{self._base_url}/api/v1/projects/{self._project_id}/database/files"
+        )
+        self._hooks_url = f"{self._base_url}/api/v1/hooks"
 
         self._storage = None
         self._functions = None

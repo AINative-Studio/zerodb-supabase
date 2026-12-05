@@ -99,6 +99,31 @@ class TestClientProperties:
         f2 = client.functions
         assert f1 is f2
 
+    def test_tables_url_is_project_scoped(self, client):
+        """Refs #11353: the flat /api/v1/public/tables route does not
+        exist -- the real tables API is project-scoped."""
+        assert client._tables_url == (
+            "https://api.ainative.studio/api/v1/projects/test-project/"
+            "database/tables"
+        )
+        assert "/api/v1/public/" not in client._tables_url
+
+    def test_files_url_is_project_scoped(self, client):
+        """Refs #11353: the flat /api/v1/public/files route does not
+        exist -- the real files API is project-scoped."""
+        assert client._files_url == (
+            "https://api.ainative.studio/api/v1/projects/test-project/"
+            "database/files"
+        )
+        assert "/api/v1/public/" not in client._files_url
+
+    def test_hooks_url_is_flat(self, client):
+        """Refs #11353/#11345/#11346: hooks are a genuine exception --
+        the real route is flat (/api/v1/hooks), not project-scoped, and
+        not under /api/v1/public/."""
+        assert client._hooks_url == "https://api.ainative.studio/api/v1/hooks"
+        assert "/api/v1/public/" not in client._hooks_url
+
 
 # ---------------------------------------------------------------------------
 # Provisioning

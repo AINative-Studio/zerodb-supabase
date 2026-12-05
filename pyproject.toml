@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zerodb-supabase"
-version = "0.1.0"
+version = "0.1.1"
 description = "Drop-in Supabase Python client replacement backed by ZeroDB. Same API, free cloud database."
 readme = "README.md"
 license = "MIT"
